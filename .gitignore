@@ -1,0 +1,24 @@
+### Secrets / environment
+.env
+.env.*
+
+### Output / generated media
+output/
+
+### IDE / editor
+.idea/
+.vscode/
+
+### Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+### Virtual environments
+venv/
+.venv/
+
+### OS files
+Thumbs.db
+desktop.ini
+
