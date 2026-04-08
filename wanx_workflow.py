@@ -46,6 +46,123 @@ def resolve_ffmpeg_path() -> str:
     )
 
 
+# ---------------------------------------------------------------
+# LLM 语义切分
+# ---------------------------------------------------------------
+
+LLM_SPLIT_MODEL = "qwen-long"
+LLM_SPLIT_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation"
+
+
+async def llm_split_prompts(
+    raw_text: str,
+    duration: int,
+    api_key: str,
+    on_update: Optional[Callable[[str], None]] = None,
+) -> list[str]:
+    """
+    调用通义千问（qwen-long）将长提示词按语义切分为多个视频片段。
+    每段时长约等于 duration 秒。
+
+    返回: ["第一段提示词", "第二段提示词", ...]
+
+    失败时抛出异常，调用方负责降级处理。
+    """
+    system_prompt = (
+        "你是一个专业的视频脚本分镜专家。用户的输入是一段视频叙事文本，"
+        "你需要将其拆分为多个语义连贯的片段，每个片段将单独生成一段视频。\n\n"
+        "拆分原则：\n"
+        "1. 每个片段时长约等于模型单次生成的时长限制（由用户指定秒数）。\n"
+        "2. 在自然的叙事断点切分（场景切换、视角切换、时间跳跃等），不要在句子中间断开。\n"
+        "3. 保留原文的视觉描述细节（颜色、动作、光线等），这些是生成质量的关键。\n"
+        "4. 每个片段的提示词应独立完整，模型拿到后无需额外上下文即可生成合理的视频。\n"
+        "5. 如果用户输入已经很短（短于等于指定时长），直接返回原文本，不拆分。\n\n"
+        "返回格式：严格纯 JSON 数组，示例：\n"
+        '["镜头1描述", "镜头2描述", "镜头3描述"]\n\n'
+        "只返回 JSON 数组，不要包含任何其他文字说明。"
+    )
+
+    user_prompt = (
+        f"单段视频时长：{duration} 秒。\n"
+        f"叙事文本如下：\n"
+        f"{raw_text}\n\n"
+        f"请按上述原则拆分为多个视频片段提示词，返回 JSON 数组。"
+    )
+
+    payload = {
+        "model": LLM_SPLIT_MODEL,
+        "input": {
+            "prompt": user_prompt,
+            "system_prompt": system_prompt,
+        },
+        "parameters": {
+            "result_format": "message",
+            "max_tokens": 2048,
+            "temperature": 0.3,
+        },
+    }
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    if on_update:
+        on_update("[LLM] 开始语义切分...")
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(
+            LLM_SPLIT_URL,
+            headers=headers,
+            data=json.dumps(payload),
+            timeout=aiohttp.ClientTimeout(total=60, connect=30),
+        ) as resp:
+            text = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"LLM 切分请求失败: HTTP {resp.status}, body={text}")
+
+            data = json.loads(text)
+            # 兼容 result_format=message 的响应结构
+            content = _pick(
+                data,
+                [
+                    "output.choices.0.message.content",
+                    "output.output_text",
+                    "output.text",
+                    "content",
+                ],
+            )
+            if not content:
+                raise RuntimeError(f"LLM 切分未返回内容，响应: {text}")
+
+            # content 可能是 JSON 字符串（需要 parse 一次）或直接是 list
+            if isinstance(content, str):
+                try:
+                    segments = json.loads(content)
+                except json.JSONDecodeError:
+                    # 尝试去掉 markdown code block
+                    stripped = content.strip()
+                    if stripped.startswith("```"):
+                        lines = stripped.splitlines()
+                        stripped = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+                    segments = json.loads(stripped)
+
+            if not isinstance(segments, list):
+                raise RuntimeError(f"LLM 切分返回格式异常，期望 list，实际: {segments}")
+
+            segments = [s.strip() for s in segments if isinstance(s, str) and s.strip()]
+            if not segments:
+                raise RuntimeError("LLM 切分返回了空数组")
+
+            if on_update:
+                on_update(f"[LLM] 切分完成，共 {len(segments)} 段")
+            return segments
+
+
+# ---------------------------------------------------------------
+# 数据结构
+# ---------------------------------------------------------------
+
 @dataclass
 class SegmentResult:
     index: int
